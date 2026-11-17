@@ -13,6 +13,7 @@ export type Clan = {
   logo_url: string | null;
   /** clan left the league: hidden from the table, old results stay */
   withdrawn?: boolean;
+  created_at?: string;
 };
 
 export type FederationSettings = {
@@ -32,6 +33,7 @@ export type Match = {
   away_score: number | null;
   played: boolean;
   organizer_id: string | null;
+  created_at?: string;
 };
 
 export type Organizer = {
