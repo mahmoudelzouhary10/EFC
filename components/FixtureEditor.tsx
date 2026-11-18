@@ -86,7 +86,7 @@ export default function FixtureEditor({
   };
 
   const complete = (md: number, idle: string[]) => {
-    const pairs = autoComplete(idle, counts, repeats);
+    const pairs = autoComplete(idle, counts, repeats, md);
     if (!pairs) {
       setError("مفيش ترتيب للكلانات اللي مش بتلعب بدون تكرار ماتش. عدّل ماتش من الجولات التانية الأول، أو ضيف الماتشات بإيدك.");
       return;

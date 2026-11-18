@@ -1,4 +1,5 @@
 import { Clan, Match } from "./types";
+import { legKey } from "./fixtureCheck";
 
 export type NewMatch = { matchday: number; home_clan_id: string; away_clan_id: string };
 
@@ -112,13 +113,13 @@ export function planFill(clans: Clan[], matches: Match[], attempts = 400): FillP
         for (let i = 0; i < free.length; i++) {
           for (let j = i + 1; j < free.length; j++) {
             const a = free[i], b = free[j];
-            if ((pc.get(key(a, b)) ?? 0) >= M) continue;
+            if ((pc.get(legKey(day.md, a, b)) ?? 0) >= 1) continue;
             used.add(a); used.add(b);
             chosen.push([a, b]);
             load[a]++; load[b]++;
-            pc.set(key(a, b), (pc.get(key(a, b)) ?? 0) + 1);
+            pc.set(legKey(day.md, a, b), (pc.get(legKey(day.md, a, b)) ?? 0) + 1);
             if (recNN(remaining - 2)) return true;
-            pc.set(key(a, b), (pc.get(key(a, b)) ?? 0) - 1);
+            pc.set(legKey(day.md, a, b), (pc.get(legKey(day.md, a, b)) ?? 0) - 1);
             load[a]--; load[b]--;
             chosen.pop();
             used.delete(a); used.delete(b);
@@ -132,13 +133,13 @@ export function planFill(clans: Clan[], matches: Match[], attempts = 400): FillP
         if (i === holes.length) return recNN(day.need - holes.length);
         const o = holes[i];
         for (const n of sortedFree()) {
-          if ((pc.get(key(n, o)) ?? 0) >= M) continue;
+          if ((pc.get(legKey(day.md, n, o)) ?? 0) >= 1) continue;
           used.add(n);
           chosen.push([n, o]);
           load[n]++;
-          pc.set(key(n, o), (pc.get(key(n, o)) ?? 0) + 1);
+          pc.set(legKey(day.md, n, o), (pc.get(legKey(day.md, n, o)) ?? 0) + 1);
           if (recHole(i + 1)) return true;
-          pc.set(key(n, o), (pc.get(key(n, o)) ?? 0) - 1);
+          pc.set(legKey(day.md, n, o), (pc.get(legKey(day.md, n, o)) ?? 0) - 1);
           load[n]--;
           chosen.pop();
           used.delete(n);

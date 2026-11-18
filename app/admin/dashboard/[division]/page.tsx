@@ -13,6 +13,7 @@ import MatchdayOrganizers from "@/components/MatchdayOrganizers";
 import FillFixtures from "@/components/FillFixtures";
 import FixtureEditor from "@/components/FixtureEditor";
 import RebuildFixtures from "@/components/RebuildFixtures";
+import DuplicateFixer from "@/components/DuplicateFixer";
 import FixtureGenerator from "@/components/FixtureGenerator";
 import FixturesList from "@/components/FixturesList";
 import FederationSettingsPanel from "@/components/FederationSettings";
@@ -118,6 +119,7 @@ export default function AdminDivisionPage({ params }: { params: { division: stri
           )}
           {tab === "editor" && (
             <div className="space-y-4">
+              <DuplicateFixer division={division} clans={clans} matches={matches} onChanged={loadAll} />
               <RebuildFixtures division={division} clans={clans} matches={matches} onChanged={loadAll} />
               <FixtureEditor division={division} clans={clans} matches={matches} organizers={organizers} onChanged={loadAll} />
             </div>

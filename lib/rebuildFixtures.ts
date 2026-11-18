@@ -1,5 +1,5 @@
 import { Clan, Match } from "./types";
-import { pairKey, repeatsPerPair } from "./fixtureCheck";
+import { LEG_LEN, legOf, pairKey, repeatsPerPair, violationRounds } from "./fixtureCheck";
 
 export type PlannedMatch = {
   matchday: number;
@@ -12,7 +12,7 @@ export type PlannedMatch = {
 export type RebuildPlan =
   | {
       ok: true;
-      /** every unplayed match of the new plan, by matchday */
+      /** every re-planned match of the open rounds, by matchday */
       rounds: Record<number, PlannedMatch[]>;
       /** existing unplayed matches to delete */
       remove: string[];
@@ -25,25 +25,39 @@ export type RebuildPlan =
       unmet: [string, string, number][];
       /** true when every required meeting was placed */
       complete: boolean;
+      /** rounds whose matches actually change */
+      changedRounds: number[];
     }
   | { ok: false; reason: string };
 
+export type RebuildOptions = {
+  /** only these rounds may change; every other unplayed match is locked in place */
+  openRounds?: Set<number>;
+  attempts?: number;
+  budget?: number;
+  /** allow an incomplete plan when no complete one exists */
+  relaxed?: boolean;
+  /** extra successful tries to compare, keeping the one that changes least */
+  extra?: number;
+};
+
 /**
- * Rebuilds every UNPLAYED match of a running league from scratch.
+ * Rebuilds the UNPLAYED matches of a running league (all of them, or only the
+ * rounds in `openRounds`). Played matches never move.
  *
- * Fixed: all played matches never move.
- * Rules the new schedule obeys:
- *   1. In every round each active clan plays at most once, and rounds are
- *      filled back up to 5 matches.
- *   2. No two clans meet more often than the league allows (1 in a single
- *      round, 2 in home & away).
- *   3. Two ORIGINAL clans (not marked as replacements) must meet exactly as
- *      many times as the league allows in total, counting what they already
- *      played. Replacement clans just fill the slots of the clans they replaced.
- * Existing unplayed matches that already fit are kept as they are, so only
- * the broken parts change.
+ * A home & away league is two legs of 9 rounds. The rules the plan obeys:
+ *   1. every round is filled back up to 5 matches, nobody plays twice in a round;
+ *   2. inside one leg a pair meets at most once;
+ *   3. two ORIGINAL clans (not marked as replacements) meet exactly once per leg,
+ *      counting what was already played;
+ *   4. matches that already fit are kept where they are.
  */
-export function rebuildPlan(clans: Clan[], matches: Match[], replacementIds: Set<string>): RebuildPlan {
+export function rebuildPlan(
+  clans: Clan[],
+  matches: Match[],
+  replacementIds: Set<string>,
+  opts: RebuildOptions = {}
+): RebuildPlan {
   const active = clans.filter((c) => !c.withdrawn);
   if (active.length !== 10) {
     return { ok: false, reason: `لازم يكون في الدرجة 10 كلانات نشطة بالظبط (دلوقتي ${active.length}).` };
@@ -51,55 +65,63 @@ export function rebuildPlan(clans: Clan[], matches: Match[], replacementIds: Set
   const perDay = 5;
   const activeIds = active.map((c) => c.id);
   const activeSet = new Set(activeIds);
-  const M = repeatsPerPair(matches);
-  const D = 9 * M;
+  const legs = repeatsPerPair(matches);
+  const D = LEG_LEN * legs;
+  const open = opts.openRounds;
 
   const played = matches.filter((m) => m.played);
-  const unplayed = matches.filter((m) => !m.played);
+  const unplayedAll = matches.filter((m) => !m.played);
+  // unplayed matches outside the open rounds stay exactly as they are
+  const locked = open ? unplayedAll.filter((m) => m.matchday >= 1 && m.matchday <= D && !open.has(m.matchday)) : [];
+  const lockedIds = new Set(locked.map((m) => m.id));
+  const fixed = [...played, ...locked];
+  const changeable = unplayedAll.filter((m) => !lockedIds.has(m.id));
 
-  const playedPair = new Map<string, number>();
-  played.forEach((m) => {
-    const k = pairKey(m.home_clan_id, m.away_clan_id);
-    playedPair.set(k, (playedPair.get(k) ?? 0) + 1);
+  const lk = (leg: number, a: string, b: string) => `${leg}#${pairKey(a, b)}`;
+  const fixedPair = new Map<string, number>();
+  fixed.forEach((m) => {
+    const k = lk(legOf(m.matchday), m.home_clan_id, m.away_clan_id);
+    fixedPair.set(k, (fixedPair.get(k) ?? 0) + 1);
   });
 
   // ---- the rounds that still have room ----
-  type Round = { d: number; free: string[]; freeSet: Set<string>; slots: number; skips: number };
+  type Round = { d: number; leg: number; free: string[]; freeSet: Set<string>; slots: number; skips: number };
   const rounds: Round[] = [];
   for (let d = 1; d <= D; d++) {
-    const pm = played.filter((m) => m.matchday === d);
+    if (open && !open.has(d)) continue;
+    const fm = fixed.filter((m) => m.matchday === d);
     const occupied = new Set<string>();
-    pm.forEach((m) => { occupied.add(m.home_clan_id); occupied.add(m.away_clan_id); });
+    fm.forEach((m) => { occupied.add(m.home_clan_id); occupied.add(m.away_clan_id); });
     const free = activeIds.filter((id) => !occupied.has(id));
-    let slots = perDay - pm.length;
+    let slots = perDay - fm.length;
     if (slots > Math.floor(free.length / 2)) slots = Math.floor(free.length / 2);
     if (slots <= 0) continue;
-    rounds.push({ d, free, freeSet: new Set(free), slots, skips: free.length - 2 * slots });
+    rounds.push({ d, leg: legOf(d), free, freeSet: new Set(free), slots, skips: free.length - 2 * slots });
   }
   if (rounds.length === 0) return { ok: false, reason: "مفيش جولات فاضلة ليها ماتشات متبقية." };
 
-  // existing unplayed matches that are still usable, per round
+  // existing changeable matches that are still usable, per round
   const existing: Record<number, Map<string, Match>> = {};
-  unplayed.forEach((m) => {
+  changeable.forEach((m) => {
     if (!activeSet.has(m.home_clan_id) || !activeSet.has(m.away_clan_id)) return;
     const mp = (existing[m.matchday] ||= new Map());
     const k = pairKey(m.home_clan_id, m.away_clan_id);
     if (!mp.has(k)) mp.set(k, m);
   });
 
-  // ---- obligations between ORIGINAL clans ----
-  const orig = activeIds.filter((id) => !replacementIds.has(id));
+  // ---- capacity per leg and obligations between ORIGINAL clans ----
   const capInit = new Map<string, number>();
   const mustInit = new Map<string, number>();
-  for (let i = 0; i < activeIds.length; i++) {
-    for (let j = i + 1; j < activeIds.length; j++) {
-      const k = pairKey(activeIds[i], activeIds[j]);
-      const cap = Math.max(0, M - (playedPair.get(k) ?? 0));
-      capInit.set(k, cap);
-      if (!replacementIds.has(activeIds[i]) && !replacementIds.has(activeIds[j])) mustInit.set(k, cap);
+  for (let leg = 1; leg <= legs; leg++) {
+    for (let i = 0; i < activeIds.length; i++) {
+      for (let j = i + 1; j < activeIds.length; j++) {
+        const k = lk(leg, activeIds[i], activeIds[j]);
+        const cap = Math.max(0, 1 - (fixedPair.get(k) ?? 0));
+        capInit.set(k, cap);
+        if (!replacementIds.has(activeIds[i]) && !replacementIds.has(activeIds[j])) mustInit.set(k, cap);
+      }
     }
   }
-  void orig;
 
   const shuffle = <T,>(a: T[]) => {
     const r = [...a];
@@ -117,37 +139,34 @@ export function rebuildPlan(clans: Clan[], matches: Match[], replacementIds: Set
     const mustLeft = new Map(mustInit);
     const chosen: Record<number, [string, string][]> = {};
     const idle: Record<number, string[]> = {};
-    const idleCount: Record<string, number> = {};
     let nodes = 0;
 
     const mustDeg = (id: string) => {
       let t = 0;
-      mustLeft.forEach((v, k) => { if (v > 0 && k.split("|").includes(id)) t += v; });
+      mustLeft.forEach((v, k) => { if (v > 0 && k.split("#")[1].split("|").includes(id)) t += v; });
       return t;
     };
 
     const forwardOk = (pos: number) => {
       if (!strict) return true;
-      const degAvail: Record<string, number> = {};
-      for (let j = pos + 1; j < order.length; j++) {
-        rounds[order[j]].free.forEach((id) => (degAvail[id] = (degAvail[id] ?? 0) + 1));
-      }
-      let ok = true;
+      const rem = order.slice(pos + 1).map((i) => rounds[i]);
+      const availNode: Record<string, number> = {};
+      rem.forEach((r) => r.free.forEach((id) => { const k = `${r.leg}#${id}`; availNode[k] = (availNode[k] ?? 0) + 1; }));
       const deg: Record<string, number> = {};
+      let ok = true;
       mustLeft.forEach((left, k) => {
         if (!ok || left <= 0) return;
-        const [a, b] = k.split("|");
-        deg[a] = (deg[a] ?? 0) + left;
-        deg[b] = (deg[b] ?? 0) + left;
+        const [legS, pk] = k.split("#");
+        const leg = Number(legS);
+        const [a, b] = pk.split("|");
         let avail = 0;
-        for (let j = pos + 1; j < order.length; j++) {
-          const r = rounds[order[j]];
-          if (r.freeSet.has(a) && r.freeSet.has(b)) avail++;
-        }
+        rem.forEach((r) => { if (r.leg === leg && r.freeSet.has(a) && r.freeSet.has(b)) avail++; });
         if (avail < left) ok = false;
+        deg[`${leg}#${a}`] = (deg[`${leg}#${a}`] ?? 0) + left;
+        deg[`${leg}#${b}`] = (deg[`${leg}#${b}`] ?? 0) + left;
       });
       if (!ok) return false;
-      for (const id of Object.keys(deg)) if (deg[id] > (degAvail[id] ?? 0)) return false;
+      for (const k of Object.keys(deg)) if (deg[k] > (availNode[k] ?? 0)) return false;
       return true;
     };
 
@@ -175,23 +194,19 @@ export function rebuildPlan(clans: Clan[], matches: Match[], replacementIds: Set
         while (i < nodeList.length && used.has(nodeList[i])) i++;
         if (i === nodeList.length) {
           if (acc.length !== r.slots) return false;
-          // apply
           acc.forEach(([a, b]) => {
-            const k = pairKey(a, b);
+            const k = lk(r.leg, a, b);
             capLeft.set(k, (capLeft.get(k) ?? 0) - 1);
             if ((mustLeft.get(k) ?? 0) > 0) mustLeft.set(k, (mustLeft.get(k) ?? 0) - 1);
           });
-          skipped.forEach((id) => (idleCount[id] = (idleCount[id] ?? 0) + 1));
           chosen[r.d] = acc.map((p) => [...p] as [string, string]);
           idle[r.d] = [...skipped];
           if (forwardOk(pos) && solveRound(pos + 1)) return true;
-          // undo
           acc.forEach(([a, b]) => {
-            const k = pairKey(a, b);
+            const k = lk(r.leg, a, b);
             capLeft.set(k, (capLeft.get(k) ?? 0) + 1);
             if (mustInit.has(k) && (mustLeft.get(k) ?? 0) < (mustInit.get(k) ?? 0)) mustLeft.set(k, (mustLeft.get(k) ?? 0) + 1);
           });
-          skipped.forEach((id) => (idleCount[id] -= 1));
           delete chosen[r.d];
           delete idle[r.d];
           return false;
@@ -202,10 +217,10 @@ export function rebuildPlan(clans: Clan[], matches: Match[], replacementIds: Set
         for (let j = i + 1; j < nodeList.length; j++) {
           const b = nodeList[j];
           if (used.has(b)) continue;
-          const k = pairKey(a, b);
+          const k = lk(r.leg, a, b);
           if ((capLeft.get(k) ?? 0) <= 0) continue;
           let s = Math.random() * 10;
-          if (preferExisting && existing[r.d]?.has(k)) s += 1000;
+          if (preferExisting && existing[r.d]?.has(pairKey(a, b))) s += 1000;
           if ((mustLeft.get(k) ?? 0) > 0) s += 300;
           partners.push({ b, s });
         }
@@ -237,76 +252,143 @@ export function rebuildPlan(clans: Clan[], matches: Match[], replacementIds: Set
       return rec(0);
     };
 
+    if (!forwardOk(-1)) return null;
     if (!solveRound(0)) return null;
     const unmet: [string, string, number][] = [];
-    mustLeft.forEach((v, k) => { if (v > 0) { const [a, b] = k.split("|"); unmet.push([a, b, v]); } });
+    mustLeft.forEach((v, k) => { if (v > 0) { const [a, b] = k.split("#")[1].split("|"); unmet.push([a, b, v]); } });
     return { chosen, idle, unmet };
   };
 
-  const chrono = rounds.map((_, i) => i);
-  let result: Result | null = null;
-  let strictFound = false;
+  // ---- turn a search result into a plan (diff against what exists) ----
+  const homeBase: Record<string, number> = {};
+  fixed.forEach((m) => (homeBase[m.home_clan_id] = (homeBase[m.home_clan_id] ?? 0) + 1));
 
-  for (let a = 0; a < 40 && !result; a++) {
-    const order = a < 6 ? chrono : shuffle(chrono);
-    result = attempt(true, a % 2 === 0, order, 60000);
-    if (result) strictFound = true;
-  }
-  if (!result) {
-    // relaxed: fill every round, keep as many required meetings as possible
-    let best: Result | null = null;
-    for (let a = 0; a < 25; a++) {
-      const r = attempt(false, a % 2 === 0, a < 3 ? chrono : shuffle(chrono), 60000);
-      if (r && (!best || r.unmet.length < best.unmet.length)) best = r;
-      if (best && best.unmet.length === 0) break;
-    }
-    result = best;
-  }
-  if (!result) {
-    return { ok: false, reason: "ماقدرتش أبني جدول للجولات الفاضلة. اتأكد إن الكلانات النشطة 10 وإن علامات الكلانات الجديدة صح." };
-  }
+  const toPlan = (res: Result, complete: boolean): RebuildPlan => {
+    const home = { ...homeBase };
+    const keptIds = new Set<string>();
+    const roundsOut: Record<number, PlannedMatch[]> = {};
+    const add: { matchday: number; home_clan_id: string; away_clan_id: string }[] = [];
+    const pending: { d: number; a: string; b: string }[] = [];
 
-  // ---- diff against what exists ----
-  const home: Record<string, number> = {};
-  played.forEach((m) => (home[m.home_clan_id] = (home[m.home_clan_id] ?? 0) + 1));
-  const keptIds = new Set<string>();
-  const roundsOut: Record<number, PlannedMatch[]> = {};
-  const add: { matchday: number; home_clan_id: string; away_clan_id: string }[] = [];
-
-  // first pass: keep matches that already exist in the same round
-  const pending: { d: number; a: string; b: string }[] = [];
-  for (const d of Object.keys(result.chosen).map(Number).sort((x, y) => x - y)) {
-    roundsOut[d] = [];
-    for (const [a, b] of result.chosen[d]) {
-      const ex = existing[d]?.get(pairKey(a, b));
-      if (ex && !keptIds.has(ex.id)) {
-        keptIds.add(ex.id);
-        home[ex.home_clan_id] = (home[ex.home_clan_id] ?? 0) + 1;
-        roundsOut[d].push({ matchday: d, home: ex.home_clan_id, away: ex.away_clan_id, existingId: ex.id });
-      } else {
-        pending.push({ d, a, b });
+    for (const d of Object.keys(res.chosen).map(Number).sort((x, y) => x - y)) {
+      roundsOut[d] = [];
+      for (const [a, b] of res.chosen[d]) {
+        const ex = existing[d]?.get(pairKey(a, b));
+        if (ex && !keptIds.has(ex.id)) {
+          keptIds.add(ex.id);
+          home[ex.home_clan_id] = (home[ex.home_clan_id] ?? 0) + 1;
+          roundsOut[d].push({ matchday: d, home: ex.home_clan_id, away: ex.away_clan_id, existingId: ex.id });
+        } else {
+          pending.push({ d, a, b });
+        }
       }
     }
-  }
-  // second pass: orient new matches so home games stay balanced
-  pending.forEach(({ d, a, b }) => {
-    const aHome = (home[a] ?? 0) <= (home[b] ?? 0);
-    const [h, w] = aHome ? [a, b] : [b, a];
-    home[h] = (home[h] ?? 0) + 1;
-    add.push({ matchday: d, home_clan_id: h, away_clan_id: w });
-    roundsOut[d].push({ matchday: d, home: h, away: w });
-  });
+    pending.forEach(({ d, a, b }) => {
+      const aHome = (home[a] ?? 0) <= (home[b] ?? 0);
+      const [h, w] = aHome ? [a, b] : [b, a];
+      home[h] = (home[h] ?? 0) + 1;
+      add.push({ matchday: d, home_clan_id: h, away_clan_id: w });
+      roundsOut[d].push({ matchday: d, home: h, away: w });
+    });
 
-  const remove = unplayed.filter((m) => !keptIds.has(m.id)).map((m) => m.id);
+    const remove = changeable.filter((m) => !keptIds.has(m.id)).map((m) => m.id);
+    const changed = new Set<number>();
+    add.forEach((m) => changed.add(m.matchday));
+    changeable.filter((m) => !keptIds.has(m.id)).forEach((m) => changed.add(m.matchday));
 
-  return {
-    ok: true,
-    rounds: roundsOut,
-    remove,
-    add,
-    keptCount: keptIds.size,
-    idle: result.idle,
-    unmet: result.unmet,
-    complete: strictFound && result.unmet.length === 0,
+    return {
+      ok: true,
+      rounds: roundsOut,
+      remove,
+      add,
+      keptCount: keptIds.size,
+      idle: res.idle,
+      unmet: res.unmet,
+      complete,
+      changedRounds: Array.from(changed).sort((x, y) => x - y),
+    };
   };
+
+  const chrono = rounds.map((_, i) => i);
+  const attempts = opts.attempts ?? 40;
+  const budget = opts.budget ?? 60000;
+  const extra = opts.extra ?? 0;
+
+  let best: RebuildPlan | null = null;
+  let successes = 0;
+  for (let a = 0; a < attempts; a++) {
+    const res = attempt(true, a % 2 === 0, a < 6 ? chrono : shuffle(chrono), budget);
+    if (!res) continue;
+    const plan = toPlan(res, res.unmet.length === 0);
+    if (plan.ok && (!best || !best.ok || plan.keptCount > best.keptCount)) best = plan;
+    successes++;
+    if (successes > extra) break;
+  }
+  if (best) return best;
+
+  if (opts.relaxed === false) return { ok: false, reason: "ماقدرتش أظبطها بتغيير الجولات دي بس." };
+
+  // relaxed: fill every round, keep as many required meetings as possible
+  let bestRelaxed: Result | null = null;
+  for (let a = 0; a < 25; a++) {
+    const r = attempt(false, a % 2 === 0, a < 3 ? chrono : shuffle(chrono), budget);
+    if (r && (!bestRelaxed || r.unmet.length < bestRelaxed.unmet.length)) bestRelaxed = r;
+    if (bestRelaxed && bestRelaxed.unmet.length === 0) break;
+  }
+  if (!bestRelaxed) {
+    return { ok: false, reason: "ماقدرتش أبني جدول للجولات الفاضلة. اتأكد إن الكلانات النشطة 10 وإن علامات الكلانات الجديدة صح." };
+  }
+  return toPlan(bestRelaxed, false);
+}
+
+/**
+ * Repairs a schedule with the smallest possible change.
+ * It starts from the rounds that actually have a problem (repeated pairing,
+ * clan twice, missing match...) and only widens to neighbouring rounds when
+ * those alone cannot be fixed. Everything outside stays untouched.
+ */
+export function repairPlan(clans: Clan[], matches: Match[], replacementIds: Set<string>): RebuildPlan {
+  const problems = violationRounds(matches, clans);
+  if (problems.size === 0) return { ok: false, reason: "مفيش مشاكل في الجدول." };
+
+  const D = LEG_LEN * repeatsPerPair(matches);
+  const editable = new Set<number>();
+  for (let d = 1; d <= D; d++) {
+    const rm = matches.filter((m) => m.matchday === d);
+    if (rm.some((m) => !m.played) || rm.length < 5) editable.add(d);
+  }
+  problems.forEach((d) => editable.add(d));
+
+  const open = new Set<number>(problems);
+  for (let k = 0; k <= D; k++) {
+    if (k > 0) {
+      problems.forEach((v) => {
+        [v - k, v + k].forEach((d) => { if (editable.has(d)) open.add(d); });
+      });
+    }
+    const isLast = open.size >= editable.size;
+    const plan = rebuildPlan(clans, matches, replacementIds, {
+      openRounds: new Set(open),
+      attempts: isLast ? 40 : 8,
+      budget: isLast ? 60000 : 12000,
+      relaxed: isLast,
+      extra: isLast ? 0 : 6,
+    });
+    if (plan.ok || isLast) return plan;
+  }
+  return { ok: false, reason: "ماقدرتش أصلّح الجدول." };
+}
+
+/** best guess of which active clans came in as replacements for withdrawn ones */
+export function guessReplacements(clans: Clan[], matches: Match[]): string[] {
+  const active = clans.filter((c) => !c.withdrawn);
+  const dates = matches.map((m) => m.created_at).filter(Boolean).sort() as string[];
+  const first = dates[0];
+  let g = first ? active.filter((c) => c.created_at && c.created_at > first).map((c) => c.id) : [];
+  if (g.length === 0) {
+    const playedBy = new Set<string>();
+    matches.filter((m) => m.played).forEach((m) => { playedBy.add(m.home_clan_id); playedBy.add(m.away_clan_id); });
+    if (playedBy.size > 0) g = active.filter((c) => !playedBy.has(c.id)).map((c) => c.id);
+  }
+  return g;
 }
