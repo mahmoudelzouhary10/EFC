@@ -27,6 +27,20 @@ export default function FixtureEditor({
   const [addDraft, setAddDraft] = useState<Record<number, { h: string; a: string }>>({});
 
   const active = useMemo(() => clans.filter((c) => !c.withdrawn).sort((a, b) => a.name.localeCompare(b.name)), [clans]);
+  const allPick = useMemo(
+    () => [...clans].sort((a, b) => Number(!!a.withdrawn) - Number(!!b.withdrawn) || a.name.localeCompare(b.name)),
+    [clans]
+  );
+  const [score, setScore] = useState<Record<string, { h: string; a: string }>>({});
+  const saveScore = (m: Match) => {
+    const d = score[m.id];
+    if (!d || d.h === "" || d.a === "") return;
+    const h = parseInt(d.h, 10), a = parseInt(d.a, 10);
+    if (isNaN(h) || isNaN(a) || h < 0 || a < 0) return;
+    return run(() => supabase.from("matches").update({
+      home_score: h, away_score: a, played: true, played_at: new Date().toISOString(),
+    }).eq("id", m.id));
+  };
   const nameOf = (id: string) => {
     const c = clans.find((x) => x.id === id);
     return c ? c.name + (c.withdrawn ? " (منسحب)" : "") : "—";
@@ -105,10 +119,9 @@ export default function FixtureEditor({
 
   const Options = ({ md, current, others }: { md: number; current: string; others: Set<string> }) => (
     <>
-      {!active.some((c) => c.id === current) && <option value={current}>{nameOf(current)}</option>}
-      {active.map((c) => (
+      {allPick.map((c) => (
         <option key={c.id} value={c.id}>
-          {c.name}{others.has(c.id) && c.id !== current ? "  ⚠ بيلعب في الجولة" : ""}
+          {c.name}{c.withdrawn ? " (منسحب)" : ""}{others.has(c.id) && c.id !== current ? "  ⚠ بيلعب في الجولة" : ""}
         </option>
       ))}
     </>
@@ -119,7 +132,7 @@ export default function FixtureEditor({
       <SectionCard className="p-4">
         <h3 className="font-ar font-bold text-sm mb-1">تعديل الجولات — {division.name_ar}</h3>
         <p className="text-[11px] leading-relaxed mb-3" style={{ color: "var(--muted)" }}>
-          تقدر تغيّر أي كلان في أي ماتش لسه ما اتلعبش، تبدّل الاستضافة، تمسح ماتش أو تضيف ماتش. الماتشات
+          تقدر تغيّر أي كلان في أي ماتش لسه ما اتلعبش (حتى الكلانات المنسحبة بتظهر في القايمة عشان ترجّعها وتسجّل نتيجتها)، تبدّل الاستضافة، تمسح ماتش أو تضيف ماتش. الماتشات
           اللي اتلعبت مقفولة. التغيير بيتحفظ فورًا. أي تحذير أحمر بيوريك كلان متكرر أو ناقص في الجولة.
         </p>
         <div className="flex items-center justify-between gap-3">
@@ -227,6 +240,25 @@ export default function FixtureEditor({
                               style={{ border: `1px solid ${bad ? RED : "var(--hairline)"}`, color: "var(--parchment)" }}>
                               <Options md={md} current={m.away_clan_id} others={othersFor(m.away_clan_id)} />
                             </select>
+                          </div>
+                          <div className="flex items-center gap-1.5 mt-2">
+                            <span className="text-[10px]" style={{ color: "var(--muted)" }}>سجّل النتيجة:</span>
+                            <input type="number" min={0} inputMode="numeric" placeholder="0"
+                              value={score[m.id]?.h ?? ""}
+                              onChange={(e) => setScore((x) => ({ ...x, [m.id]: { h: e.target.value, a: x[m.id]?.a ?? "" } }))}
+                              className="w-12 text-center rounded-lg py-1 text-[12px] bg-obsidian font-data"
+                              style={{ border: "1px solid var(--hairline)", color: "var(--parchment)" }} />
+                            <span className="text-[11px]" style={{ color: "var(--muted)" }}>–</span>
+                            <input type="number" min={0} inputMode="numeric" placeholder="0"
+                              value={score[m.id]?.a ?? ""}
+                              onChange={(e) => setScore((x) => ({ ...x, [m.id]: { h: x[m.id]?.h ?? "", a: e.target.value } }))}
+                              className="w-12 text-center rounded-lg py-1 text-[12px] bg-obsidian font-data"
+                              style={{ border: "1px solid var(--hairline)", color: "var(--parchment)" }} />
+                            <button disabled={busy || !score[m.id]?.h || !score[m.id]?.a} onClick={() => saveScore(m)}
+                              className="px-2.5 py-1 rounded-lg text-[11px] font-bold disabled:opacity-40"
+                              style={{ background: "var(--accent-soft)", border: "1px solid var(--accent-line)", color: "var(--accent-hi)" }}>
+                              حفظ
+                            </button>
                           </div>
                           <div className="flex items-center justify-between mt-1.5">
                             <span className="text-[10px]" style={{ color: RED }}>
