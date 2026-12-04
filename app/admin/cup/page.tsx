@@ -9,6 +9,7 @@ import CupGroupStage from "@/components/CupGroupStage";
 import CupRounds from "@/components/CupRounds";
 import CupReplaceClan from "@/components/CupReplaceClan";
 import CupDrawEditor from "@/components/CupDrawEditor";
+import BracketRedraw from "@/components/BracketRedraw";
 import CupBracket from "@/components/CupBracket";
 import { SectionCard } from "@/components/ui";
 
@@ -321,6 +322,11 @@ export default function AdminCupPage() {
 
       {cup?.status === "group_stage" && (
         <CupDrawEditor cup={cup} groups={groups} groupClans={groupClans}
+          cupMatches={cupMatches} allClans={allClans} onChanged={load} />
+      )}
+
+      {cup?.status === "knockout" && (
+        <BracketRedraw cup={cup} groups={groups} groupClans={groupClans}
           cupMatches={cupMatches} allClans={allClans} onChanged={load} />
       )}
 
